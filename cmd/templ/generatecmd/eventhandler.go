@@ -146,6 +146,12 @@ func (h *FSEventHandler) HandleEvent(ctx context.Context, event fsnotify.Event) 
 
 	// If the file hasn't been updated since the last time we processed it, ignore it.
 	fileInfo, err := os.Stat(event.Name)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Check the file itself instead of the event's operation: an atomic save
+		// (write a temporary file, then rename it over the original) sends Remove
+		// or Rename for a file that exists again by the time the event is handled.
+		return h.handleRemovedFile(event.Name), nil
+	}
 	if err != nil {
 		return GenerateResult{}, fmt.Errorf("failed to stat %q: %w", event.Name, err)
 	}
@@ -198,6 +204,56 @@ func (h *FSEventHandler) HandleEvent(ctx context.Context, event fsnotify.Event) 
 	h.Log.Debug("Generated code", slog.String("file", event.Name), slog.Duration("in", time.Since(start)))
 
 	return result, nil
+}
+
+// handleRemovedFile handles an event for a file that no longer exists, because
+// it was deleted, renamed, or moved away.
+func (h *FSEventHandler) handleRemovedFile(fileName string) (result GenerateResult) {
+	// Forget the file, so that it's processed again if it comes back, even
+	// with an older modification time (e.g. moved back, or restored from a backup).
+	h.fileNameToLastModTime.Delete(fileName)
+
+	if strings.HasSuffix(fileName, "_templ.go") {
+		// If the templ file was removed too, that's what gets reported. If
+		// not, forget the hash so that the next generation writes the file again.
+		h.hashes.Delete(fileName)
+		return GenerateResult{}
+	}
+
+	// Removing a Go file (or any other watched file) changes the program.
+	if !strings.HasSuffix(fileName, ".templ") {
+		if h.devMode {
+			h.Log.Info("Watched file removed", slog.String("file", fileName))
+		}
+		return GenerateResult{WatchedFileUpdated: true}
+	}
+
+	// Handle templ files.
+	if errorCleared := h.fileNameToError.Delete(fileName); errorCleared {
+		h.Log.Info("Error cleared", slog.String("file", fileName), slog.Int("errors", h.fileNameToError.Count()))
+	}
+	h.fileNameToOutput.Delete(fileName)
+	if h.devMode {
+		txtFileName := runtime.GetDevModeTextFileName(fileName)
+		h.hashes.Delete(txtFileName)
+		if err := os.Remove(txtFileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			h.Log.Warn("Failed to remove development mode text file", slog.Any("error", err))
+		}
+	}
+	if h.keepOrphanedFiles {
+		return GenerateResult{}
+	}
+	// The generated Go file is orphaned.
+	goFileName := strings.TrimSuffix(fileName, ".templ") + "_templ.go"
+	h.hashes.Delete(goFileName)
+	h.Log.Debug("Deleting orphaned Go file", slog.String("file", goFileName))
+	if err := os.Remove(goFileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		h.Log.Warn("Failed to remove orphaned file", slog.Any("error", err))
+		return GenerateResult{}
+	}
+	// The Go file may already be gone, e.g. when the whole directory was
+	// deleted. The program has changed either way.
+	return GenerateResult{TemplFileGoUpdated: true}
 }
 
 func goFileIsUpToDate(templFileName string, templFileLastMod time.Time) (upToDate bool) {

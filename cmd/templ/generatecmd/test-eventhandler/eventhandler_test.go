@@ -134,6 +134,184 @@ templ hello() {
 	})
 }
 
+func TestRemovedFiles(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{}))
+	ctx := context.Background()
+
+	templContent := []byte(`package testremovedfiles
+
+templ hello() {
+	<div>Hello</div>
+}
+`)
+	writeFile := func(t *testing.T, name string, content []byte) {
+		t.Helper()
+		if err := os.WriteFile(name, content, 0o644); err != nil {
+			t.Fatalf("failed to write %s: %v", name, err)
+		}
+	}
+	removeFile := func(t *testing.T, name string) {
+		t.Helper()
+		if err := os.Remove(name); err != nil {
+			t.Fatalf("failed to remove %s: %v", name, err)
+		}
+	}
+	handle := func(t *testing.T, fseh *generatecmd.FSEventHandler, name string, op fsnotify.Op) generatecmd.GenerateResult {
+		t.Helper()
+		result, err := fseh.HandleEvent(ctx, fsnotify.Event{Name: name, Op: op})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		return result
+	}
+	newHandler := func(dir string, keepOrphanedFiles bool) *generatecmd.FSEventHandler {
+		return generatecmd.NewFSEventHandler(log, dir, false, []generator.GenerateOpt{}, false, keepOrphanedFiles, generatecmd.FileWriter, false)
+	}
+
+	// Remove is sent when a file is deleted, Rename when it's renamed or moved away.
+	for _, op := range []fsnotify.Op{fsnotify.Remove, fsnotify.Rename} {
+		t.Run("a removed Go file is reported as updated/"+op.String(), func(t *testing.T) {
+			dir := t.TempDir()
+			goFileName := filepath.Join(dir, "main.go")
+			writeFile(t, goFileName, []byte("package main\n"))
+			fseh := newHandler(dir, false)
+			handle(t, fseh, goFileName, fsnotify.Create)
+
+			removeFile(t, goFileName)
+			result := handle(t, fseh, goFileName, op)
+			if diff := cmp.Diff(generatecmd.GenerateResult{WatchedFileUpdated: true}, result); diff != "" {
+				t.Error(diff)
+			}
+		})
+	}
+
+	t.Run("a Go file that comes back with an older modification time is reported as updated", func(t *testing.T) {
+		dir := t.TempDir()
+		goFileName := filepath.Join(dir, "main.go")
+		writeFile(t, goFileName, []byte("package main\n"))
+		fseh := newHandler(dir, false)
+		handle(t, fseh, goFileName, fsnotify.Create)
+		removeFile(t, goFileName)
+		handle(t, fseh, goFileName, fsnotify.Remove)
+
+		writeFile(t, goFileName, []byte("package main\n"))
+		older := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(goFileName, older, older); err != nil {
+			t.Fatalf("failed to update file times: %v", err)
+		}
+		result := handle(t, fseh, goFileName, fsnotify.Create)
+		if !result.WatchedFileUpdated {
+			t.Error("expected WatchedFileUpdated to be true")
+		}
+	})
+
+	t.Run("a Remove event for a file that exists is handled as an update", func(t *testing.T) {
+		// Editors that save atomically replace the file, which sends Remove or Rename for it.
+		dir := t.TempDir()
+		goFileName := filepath.Join(dir, "main.go")
+		writeFile(t, goFileName, []byte("package main\n"))
+		fseh := newHandler(dir, false)
+
+		result := handle(t, fseh, goFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{WatchedFileUpdated: true}, result); diff != "" {
+			t.Error(diff)
+		}
+	})
+
+	t.Run("a removed templ file has its generated Go file deleted", func(t *testing.T) {
+		dir := t.TempDir()
+		templFileName := filepath.Join(dir, "hello.templ")
+		goFileName := filepath.Join(dir, "hello_templ.go")
+		writeFile(t, templFileName, templContent)
+		fseh := newHandler(dir, false)
+		handle(t, fseh, templFileName, fsnotify.Create)
+		if _, err := os.Stat(goFileName); err != nil {
+			t.Fatalf("expected generated Go file to exist: %v", err)
+		}
+
+		removeFile(t, templFileName)
+		result := handle(t, fseh, templFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{TemplFileGoUpdated: true}, result); diff != "" {
+			t.Error(diff)
+		}
+		if _, err := os.Stat(goFileName); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("expected generated Go file to be deleted, got error: %v", err)
+		}
+
+		// Deleting the generated file sends its own event, which must not be reported again.
+		result = handle(t, fseh, goFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{}, result); diff != "" {
+			t.Error(diff)
+		}
+	})
+
+	t.Run("a templ file removed along with its generated Go file is reported as updated", func(t *testing.T) {
+		dir := t.TempDir()
+		templFileName := filepath.Join(dir, "hello.templ")
+		goFileName := filepath.Join(dir, "hello_templ.go")
+		writeFile(t, templFileName, templContent)
+		fseh := newHandler(dir, false)
+		handle(t, fseh, templFileName, fsnotify.Create)
+
+		// Deleting a directory removes both files before either event is handled.
+		removeFile(t, templFileName)
+		removeFile(t, goFileName)
+		result := handle(t, fseh, templFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{TemplFileGoUpdated: true}, result); diff != "" {
+			t.Error(diff)
+		}
+		result = handle(t, fseh, goFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{}, result); diff != "" {
+			t.Error(diff)
+		}
+	})
+
+	t.Run("a removed templ file keeps its generated Go file if orphaned files are kept", func(t *testing.T) {
+		dir := t.TempDir()
+		templFileName := filepath.Join(dir, "hello.templ")
+		goFileName := filepath.Join(dir, "hello_templ.go")
+		writeFile(t, templFileName, templContent)
+		fseh := newHandler(dir, true)
+		handle(t, fseh, templFileName, fsnotify.Create)
+
+		removeFile(t, templFileName)
+		result := handle(t, fseh, templFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{}, result); diff != "" {
+			t.Error(diff)
+		}
+		if _, err := os.Stat(goFileName); err != nil {
+			t.Errorf("expected generated Go file to be kept: %v", err)
+		}
+	})
+
+	t.Run("a removed generated Go file is written again by the next generation", func(t *testing.T) {
+		dir := t.TempDir()
+		templFileName := filepath.Join(dir, "hello.templ")
+		goFileName := filepath.Join(dir, "hello_templ.go")
+		writeFile(t, templFileName, templContent)
+		fseh := newHandler(dir, false)
+		handle(t, fseh, templFileName, fsnotify.Create)
+
+		removeFile(t, goFileName)
+		result := handle(t, fseh, goFileName, fsnotify.Remove)
+		if diff := cmp.Diff(generatecmd.GenerateResult{}, result); diff != "" {
+			t.Error(diff)
+		}
+
+		now := time.Now().Add(time.Second)
+		if err := os.Chtimes(templFileName, now, now); err != nil {
+			t.Fatalf("failed to update file times: %v", err)
+		}
+		result = handle(t, fseh, templFileName, fsnotify.Write)
+		if !result.GoFileWritten {
+			t.Error("expected GoFileWritten to be true")
+		}
+		if _, err := os.Stat(goFileName); err != nil {
+			t.Errorf("expected generated Go file to exist: %v", err)
+		}
+	})
+}
+
 // extractErrorList unwraps errors until it finds a scanner.ErrorList
 func extractErrorList(err error) (scanner.ErrorList, bool) {
 	if err == nil {
